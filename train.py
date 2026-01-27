@@ -8,6 +8,7 @@ import torch
 import wandb
 from datasets import load_dataset
 from huggingface_hub import HfApi
+from tqdm import tqdm
 
 from mhc_nanogpt import MHCNanoGPT
 
@@ -24,14 +25,14 @@ class GPTConfig:
     n_streams: int = 4
 
 batch_size = 16
-gradient_accumulation_steps = 32
-max_iters = 5000
+gradient_accumulation_steps = 4
+max_iters = 20000
 learning_rate = 1e-3
 decay_lr = True
 warmup_iters = 200
-lr_decay_iters = 5000
+lr_decay_iters = 20000
 min_lr = 1e-4
-eval_interval = 250
+eval_interval = 500
 eval_iters = 20
 log_interval = 10
 out_dir = 'out'
@@ -81,29 +82,57 @@ def main():
     
     # Data loader
     print("Loading Cosmopedia (stories subset) dataset (streaming)...")
-    dataset = load_dataset("HuggingFaceTB/cosmopedia", "stories", split="train", streaming=True)
+
+    full_dataset = load_dataset("HuggingFaceTB/cosmopedia", "stories", split="train", streaming=True)
+    shuffled_dataset = full_dataset.shuffle(seed=42, buffer_size=10000)
+
+    val_dataset = shuffled_dataset.take(5000)
+    train_dataset = shuffled_dataset.skip(5000) 
+
     enc = tiktoken.get_encoding("gpt2")
     
-    def data_generator():
+    def data_generator(split_dataset):
         buffer = []
-        for item in dataset:
+        for item in split_dataset:
             tokens = enc.encode_ordinary(item['text'])
             buffer.extend(tokens)
             while len(buffer) >= config.block_size + 1:
                 yield torch.tensor(buffer[:config.block_size + 1], dtype=torch.long)
                 buffer = buffer[config.block_size + 1:]
                 
-    train_iter = iter(data_generator())
+    train_iter = iter(data_generator(train_dataset))
+
+    @torch.no_grad()
+    def estimate_loss(eval_iters):
+        model.eval()
+        losses = torch.zeros(eval_iters)
+        
+        val_iter_local = iter(data_generator(val_dataset))
+        
+        for k in range(eval_iters):
+            try:
+                batch_data = [next(val_iter_local) for _ in range(batch_size)]
+            except StopIteration:
+                break
+            
+            batch_tensor = torch.stack(batch_data).to(device)
+            X, Y = batch_tensor[:, :-1], batch_tensor[:, 1:]
+            logits, loss = model(X, Y)
+            losses[k] = loss.item()
+        model.train()
+        return losses.mean()
 
     # Training loop
     X, Y = None, None
     t0 = time.time()
+
+    pbar = tqdm(range(max_iters), desc="Training")
     
-    for iter_num in range(max_iters):
+    for iter_num in pbar:
         try:
             batch_data = [next(train_iter) for _ in range(batch_size)]
         except StopIteration:
-            train_iter = iter(data_generator())
+            train_iter = iter(data_generator(train_dataset))
             batch_data = [next(train_iter) for _ in range(batch_size)]
             
         batch_tensor = torch.stack(batch_data).to(device)
@@ -126,20 +155,36 @@ def main():
             lossf = loss.item()
             dt = time.time() - t0
             t0 = time.time()
-            print(f"iter {iter_num}: loss {lossf:.4f}, time {dt*1000:.2f}ms, lr {lr:.2e}")
             
-            if wandb_project:
-                wandb.log({
-                    "iter": iter_num,
-                    "train/loss": lossf,
-                    "train/lr": lr,
-                    "train/time_ms": dt * 1000,
-                })
+            if iter_num % eval_interval == 0:
+                val_loss = estimate_loss(eval_iters)
+                perplexity = math.exp(val_loss)
+                
+                print(f"\nStep {iter_num}: train loss {lossf:.4f}, val loss {val_loss:.4f}, ppl {perplexity:.2f}")
+                
+                if wandb_project:
+                    wandb.log({
+                        "iter": iter_num,
+                        "train/loss": lossf,
+                        "val/loss": val_loss,
+                        "val/perplexity": perplexity,
+                        "train/lr": lr,
+                        "train/time_ms": dt * 1000,
+                    })
+            else:
+                if wandb_project:
+                    wandb.log({
+                        "iter": iter_num,
+                        "train/loss": lossf,
+                        "train/lr": lr,
+                        "train/time_ms": dt * 1000,
+                    })
 
-        # Checkpointing
+            pbar.set_description(f"Training (loss={lossf:.4f}, lr={lr:.2e})")
+
         if iter_num > 0 and iter_num % 1000 == 0:
             checkpoint_path = os.path.join(out_dir, f'ckpt_{iter_num}.pt')
-            print(f"Saving checkpoint to {checkpoint_path}")
+            tqdm.write(f"Saving checkpoint to {checkpoint_path}")
             os.makedirs(out_dir, exist_ok=True)
             torch.save(model.state_dict(), checkpoint_path)
 
