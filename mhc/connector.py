@@ -10,7 +10,7 @@ def sinkhorn_knopp(matrix: torch.Tensor, iters: int = 5, eps: float = 1e-8) -> t
     return q
 
 class mHCConnector(nn.Module):
-    def __init__(self, n_streams: int, init_scale: float = 0.02):
+    def __init__(self, n_streams: int, init_scale: float = 0.1):
         super().__init__()
         self.n_streams = n_streams
 
